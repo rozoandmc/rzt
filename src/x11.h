@@ -27,6 +27,9 @@ typedef struct {
     XftFont *font[4];
     int cw, ch, ascent;
     int max_w, max_h;
+    int pointer_hand;
+    Cursor cur_text;
+    Cursor cur_hand;
 
     XftColor fg, bg, cursor, sel_fg, sel_bg;
 
@@ -63,5 +66,6 @@ int  x11_selection_notify(X11 *x, XEvent *ev, char **out, size_t *outlen);
 void x11_request_paste(X11 *x, int primary);
 int  x11_lookup_key(X11 *x, XKeyEvent *ev, char *buf, int buflen, KeySym *ks);
 int  x11_is_alt(X11 *x, unsigned int state);
+void x11_set_pointer(X11 *x, int hand);
 
 #endif

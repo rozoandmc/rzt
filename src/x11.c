@@ -117,8 +117,10 @@ int x11_init(X11 *x, Config *cfg) {
     x->gc = XCreateGC(x->dpy, x->win, GCGraphicsExposures, &gcv);
     XSetGraphicsExposures(x->dpy, x->gc, False);
 
-    Cursor cur = XCreateFontCursor(x->dpy, XC_xterm);
-    XDefineCursor(x->dpy, x->win, cur);
+    x->cur_text = XCreateFontCursor(x->dpy, XC_xterm);
+    x->cur_hand = XCreateFontCursor(x->dpy, XC_hand2);
+    XDefineCursor(x->dpy, x->win, x->cur_text);
+    x->pointer_hand = 0;
 
     x->font[0] = open_font(x, cfg->font, NULL);
     x->font[1] = open_font(x, cfg->font, ":weight=bold");
@@ -161,6 +163,15 @@ int x11_init(X11 *x, Config *cfg) {
     XMapWindow(x->dpy, x->win);
     XFlush(x->dpy);
     return 1;
+}
+
+void x11_set_pointer(X11 *x, int hand) {
+    hand = hand ? 1 : 0;
+    if (x->pointer_hand == hand)
+        return;
+    x->pointer_hand = hand;
+    XDefineCursor(x->dpy, x->win, hand ? x->cur_hand : x->cur_text);
+    XFlush(x->dpy);
 }
 
 void x11_fini(X11 *x) {

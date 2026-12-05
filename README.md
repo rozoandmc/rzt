@@ -76,6 +76,7 @@ The configuration file is a simple `key = value` format. Lines beginning with
 | `scrollback` | Number of scrollback lines kept. |
 | `cursor_blink` | `true`/`false`. |
 | `shell` | Shell (or command) to start. Defaults to `$SHELL`. |
+| `url_handler` | Command used to open URLs (default: `xdg-open`, with fallbacks). |
 | `foreground`, `fg` | Default foreground colour. |
 | `background`, `bg` | Default background colour. |
 | `cursor` | Cursor colour. |
@@ -107,6 +108,20 @@ clipboard.
 
 While in copy mode the terminal shows the scrollback plus the live screen; new
 output continues to be collected.
+
+## URLs
+
+- Hold `Ctrl` and left-click a URL to open it.
+- Hovering a URL with `Ctrl` held underlines it and shows a hand cursor.
+- In copy mode, move the cursor onto a URL and press `o` (or `Enter` on a URL)
+  to open it.
+- The opener defaults to `xdg-open`; change it with `url_handler` in
+  `rzt.conf`. If the configured opener is not available, `rzt` falls back to
+  common system handlers (for example `gio open` or an installed browser).
+
+Detected schemes: `https://`, `http://`, `file://`, `ftp://`, `mailto:` and
+bare `www.` links. Trailing punctuation is trimmed when it is not part of the
+URL.
 
 ## Images and Yazi
 

@@ -73,6 +73,7 @@ void config_defaults(Config *c) {
     c->padding = 6;
     c->scrollback = 2000;
     c->cursor_blink = 0;
+    snprintf(c->url_handler, sizeof(c->url_handler), "xdg-open");
     c->fg = (Rgb){0xd4, 0xd4, 0xd8};
     c->bg = (Rgb){0x10, 0x10, 0x14};
     c->cursor = (Rgb){0xe6, 0xe6, 0xea};
@@ -159,6 +160,9 @@ int config_load(Config *c, const char *path) {
                 c->scrollback = 100000;
         } else if (!strcmp(key, "shell")) {
             snprintf(c->shell, sizeof(c->shell), "%s", val);
+        } else if (!strcmp(key, "url_handler")) {
+            if (*val)
+                snprintf(c->url_handler, sizeof(c->url_handler), "%s", val);
         } else if (!strcmp(key, "cursor_blink")) {
             c->cursor_blink = !strcmp(val, "true") || !strcmp(val, "1") || !strcmp(val, "yes");
         } else if (!strcmp(key, "foreground") || !strcmp(key, "fg")) {

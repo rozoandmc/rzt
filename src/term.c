@@ -3,12 +3,14 @@
 #include <X11/keysym.h>
 #include <ctype.h>
 #include <errno.h>
+#include <fcntl.h>
 #include <pty.h>
 #include <signal.h>
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
 #include <sys/ioctl.h>
+#include <sys/wait.h>
 #include <unistd.h>
 #include <wchar.h>
 #include <wctype.h>
@@ -149,10 +151,6 @@ static int line_last_nonblank(Term *t, uint64_t line) {
             return c;
     }
     return 0;
-}
-
-static int same_rgb(Rgb a, Rgb b) {
-    return a.r == b.r && a.g == b.g && a.b == b.b;
 }
 
 /* ------------------------------------------------------------------ */
@@ -506,6 +504,226 @@ static int utf8_encode(uint32_t cp, char *o) {
     return 4;
 }
 
+static int same_rgb(Rgb a, Rgb b) {
+    return a.r == b.r && a.g == b.g && a.b == b.b;
+}
+
+/* ------------------------------------------------------------------ */
+/* URL detection                                                       */
+/* ------------------------------------------------------------------ */
+
+static int url_char(int c) {
+    return (c >= 'a' && c <= 'z') || (c >= 'A' && c <= 'Z') ||
+           (c >= '0' && c <= '9') ||
+           c == '-' || c == '.' || c == '_' || c == '~' || c == ':' ||
+           c == '/' || c == '?' || c == '#' || c == '[' || c == ']' ||
+           c == '@' || c == '!' || c == '$' || c == '&' || c == '\'' ||
+           c == '(' || c == ')' || c == '*' || c == '+' || c == ',' ||
+           c == ';' || c == '%' || c == '=';
+}
+
+static int url_scheme(const char *s, size_t len, size_t i, size_t *start) {
+    static const char *schemes[] = {
+        "https://", "http://", "file://", "ftp://", "mailto:", NULL
+    };
+    for (int k = 0; schemes[k]; k++) {
+        size_t n = strlen(schemes[k]);
+        if (i + n <= len && memcmp(s + i, schemes[k], n) == 0) {
+            *start = i;
+            return 1;
+        }
+    }
+    if (i + 4 <= len && memcmp(s + i, "www.", 4) == 0) {
+        if (i == 0 || (!isalnum((unsigned char)s[i - 1]) && s[i - 1] != '_' && s[i - 1] != '/')) {
+            *start = i;
+            return 1;
+        }
+    }
+    return 0;
+}
+
+static size_t url_trim_end(const char *s, size_t start, size_t end) {
+    while (end > start) {
+        unsigned char c = (unsigned char)s[end - 1];
+        if (c == '.' || c == ',' || c == ';' || c == ':' || c == '!' ||
+            c == '?' || c == '\'' || c == '"' )
+            end--;
+        else if (c == ')' || c == ']' || c == '}' || c == '>') {
+            unsigned char open = (c == ')') ? '(' : (c == ']') ? '[' : (c == '}') ? '{' : '<';
+            int bal = 0;
+            for (size_t i = start; i < end; i++) {
+                if ((unsigned char)s[i] == open) bal++;
+                if ((unsigned char)s[i] == c) bal--;
+            }
+            if (bal < 0)
+                end--;
+            else
+                break;
+        } else {
+            break;
+        }
+    }
+    return end;
+}
+
+static void build_line_text(Term *t, uint64_t line, char *buf, size_t bufsz,
+                            int *col_at_byte, int *byte_at_col) {
+    size_t n = 0;
+    int cols = t->cols;
+    for (int c = 0; c <= cols; c++)
+        byte_at_col[c] = (int)n;
+    for (int col = 0; col < cols;) {
+        VTermScreenCell cell;
+        term_cell(t, line, col, &cell);
+        int w = cell.width > 0 ? cell.width : 1;
+        int start_byte = (int)n;
+        if (cell.width == 0) {
+            byte_at_col[col] = (int)n;
+            col++;
+            continue;
+        }
+        if (cell.chars[0] == 0 || cell.chars[0] == PLACEHOLDER) {
+            if (n + 1 < bufsz) {
+                buf[n] = ' ';
+                col_at_byte[n] = col;
+                n++;
+            }
+        } else {
+            for (int k = 0; k < VTERM_MAX_CHARS_PER_CELL && cell.chars[k]; k++) {
+                char tmp[4];
+                int len = utf8_encode(cell.chars[k], tmp);
+                if (n + (size_t)len >= bufsz)
+                    break;
+                for (int j = 0; j < len; j++) {
+                    buf[n] = tmp[j];
+                    col_at_byte[n] = col;
+                    n++;
+                }
+            }
+        }
+        for (int j = 0; j < w && col + j <= cols; j++)
+            byte_at_col[col + j] = start_byte;
+        col += w;
+        for (int j = col; j <= cols; j++)
+            byte_at_col[j] = (int)n;
+    }
+    if (n >= bufsz)
+        n = bufsz ? bufsz - 1 : 0;
+    buf[n] = 0;
+    col_at_byte[n] = cols > 0 ? cols - 1 : 0;
+}
+
+static int find_url_at(Term *t, uint64_t line, int col,
+                       char *out, size_t outsz, int *c0, int *c1) {
+    size_t bufsz = (size_t)t->cols * 4 + 8;
+    char *buf = malloc(bufsz);
+    int *col_at_byte = malloc((bufsz + 1) * sizeof(int));
+    int *byte_at_col = malloc(((size_t)t->cols + 2) * sizeof(int));
+    int found = 0;
+    if (!buf || !col_at_byte || !byte_at_col)
+        goto done;
+
+    build_line_text(t, line, buf, bufsz, col_at_byte, byte_at_col);
+    size_t len = strlen(buf);
+    int b = byte_at_col[col < 0 ? 0 : (col >= t->cols ? t->cols - 1 : col)];
+    if (b < 0) b = 0;
+    if ((size_t)b > len) b = (int)len;
+
+    for (size_t i = 0; i < len; ) {
+        size_t start = 0;
+        if (!url_scheme(buf, len, i, &start)) {
+            i++;
+            continue;
+        }
+        size_t end = start;
+        while (end < len && url_char((unsigned char)buf[end]))
+            end++;
+        end = url_trim_end(buf, start, end);
+        if (end > start && b >= (int)start && b < (int)end) {
+            size_t ulen = end - start;
+            if (ulen >= outsz)
+                ulen = outsz - 1;
+            memcpy(out, buf + start, ulen);
+            out[ulen] = 0;
+            if (strncmp(out, "www.", 4) == 0) {
+                char *tmp = malloc(ulen + 9);
+                if (tmp) {
+                    snprintf(tmp, ulen + 9, "https://%s", out);
+                    snprintf(out, outsz, "%s", tmp);
+                    free(tmp);
+                }
+            }
+            *c0 = col_at_byte[start];
+            *c1 = col_at_byte[end > start ? end - 1 : start];
+            found = 1;
+            goto done;
+        }
+        i = end > start ? end : start + 1;
+    }
+
+done:
+    free(buf);
+    free(col_at_byte);
+    free(byte_at_col);
+    return found;
+}
+
+static void open_url(Term *t, const char *url) {
+    if (!url || !*url)
+        return;
+    const char *handler = t->cfg->url_handler[0] ? t->cfg->url_handler : "xdg-open";
+    pid_t pid = fork();
+    if (pid == 0) {
+        setsid();
+        int devnull = open("/dev/null", O_RDWR);
+        if (devnull >= 0) {
+            dup2(devnull, STDIN_FILENO);
+            dup2(devnull, STDOUT_FILENO);
+            dup2(devnull, STDERR_FILENO);
+            if (devnull > 2)
+                close(devnull);
+        }
+        execlp(handler, handler, url, (char *)NULL);
+        /* Fallbacks for systems without the configured handler (e.g. no xdg-open). */
+        if (strcmp(handler, "xdg-open") != 0)
+            execlp("xdg-open", "xdg-open", url, (char *)NULL);
+        execlp("gio", "gio", "open", url, (char *)NULL);
+        execlp("sensible-browser", "sensible-browser", url, (char *)NULL);
+        execlp("x-www-browser", "x-www-browser", url, (char *)NULL);
+        execlp("firefox", "firefox", url, (char *)NULL);
+        execlp("chromium", "chromium", url, (char *)NULL);
+        _exit(127);
+    }
+}
+
+static int hover_is_url_col(Term *t, uint64_t line, int col) {
+    return t->hover_active && line == t->hover_line && col >= t->hover_c0 && col <= t->hover_c1;
+}
+
+static void update_hover(Term *t, uint64_t line, int col, int ctrl) {
+    char url[2048];
+    int c0 = 0, c1 = 0;
+    int active = 0;
+    if (ctrl && find_url_at(t, line, col, url, sizeof(url), &c0, &c1)) {
+        active = 1;
+        if (!t->hover_active || t->hover_line != line || t->hover_c0 != c0 ||
+            t->hover_c1 != c1 || strcmp(t->hover_url, url) != 0) {
+            snprintf(t->hover_url, sizeof(t->hover_url), "%s", url);
+            t->hover_line = line;
+            t->hover_c0 = c0;
+            t->hover_c1 = c1;
+            t->hover_active = 1;
+            mark_all(t);
+        }
+    }
+    if (!active && t->hover_active) {
+        t->hover_active = 0;
+        t->hover_url[0] = 0;
+        mark_all(t);
+    }
+    x11_set_pointer(t->x, t->hover_active);
+}
+
 static uint32_t utf8_decode(const unsigned char *s, size_t n, size_t *i) {
     unsigned c = s[(*i)++];
     if (c < 0x80)
@@ -589,8 +807,9 @@ static void draw_row_text(Term *t, int d) {
         Rgb fg, bg;
         cell_colors(t, &c, id, col, &fg, &bg);
         int fi = (c.attrs.bold ? 1 : 0) | (c.attrs.italic ? 2 : 0);
+        int hovered = hover_is_url_col(t, id, col);
         int attr = (c.attrs.underline & 3) | (c.attrs.strike ? 8 : 0) |
-                   (c.attrs.conceal ? 16 : 0);
+                   (c.attrs.conceal ? 16 : 0) | (hovered ? 1 : 0);
         int start = col;
         int n = 0;
         int width = 0;
@@ -606,8 +825,9 @@ static void draw_row_text(Term *t, int d) {
             Rgb f2, b2;
             cell_colors(t, &c2, id, col, &f2, &b2);
             int fi2 = (c2.attrs.bold ? 1 : 0) | (c2.attrs.italic ? 2 : 0);
+            int hovered2 = hover_is_url_col(t, id, col);
             int attr2 = (c2.attrs.underline & 3) | (c2.attrs.strike ? 8 : 0) |
-                        (c2.attrs.conceal ? 16 : 0);
+                        (c2.attrs.conceal ? 16 : 0) | (hovered2 ? 1 : 0);
             if (!same_rgb(f2, fg) || fi2 != fi || attr2 != attr)
                 break;
             if (c2.attrs.conceal || c2.chars[0] == 0 ||
@@ -1215,6 +1435,16 @@ static int copy_key(Term *t, KeySym ks, unsigned state) {
         t->sel_active = 0;
         exit_copy(t);
         return 1;
+    case XK_o:
+    case XK_Return: {
+        char url[2048];
+        int c0 = 0, c1 = 0;
+        if (find_url_at(t, t->sel_line, t->sel_col, url, sizeof(url), &c0, &c1)) {
+            open_url(t, url);
+            return 1;
+        }
+        return 0;
+    }
     case XK_Page_Up:
         move_line(t, -(t->rows - 2));
         return 1;
@@ -1557,6 +1787,16 @@ void term_button(Term *t, XButtonEvent *ev, int pressed) {
         return;
     }
 
+    /* Ctrl+left-click opens a URL, even when an app enables mouse reporting. */
+    if (ev->button == Button1 && pressed && (ev->state & ControlMask)) {
+        char url[2048];
+        int c0 = 0, c1 = 0;
+        if (find_url_at(t, line, col, url, sizeof(url), &c0, &c1)) {
+            open_url(t, url);
+            return;
+        }
+    }
+
     if (t->mouse_mode != VTERM_PROP_MOUSE_NONE && !t->copy_mode) {
         int r = (int)(line - t->total_lines);
         if (r < 0) r = 0;
@@ -1608,8 +1848,11 @@ void term_motion(Term *t, XMotionEvent *ev) {
             if (r >= t->rows) r = t->rows - 1;
             vterm_mouse_move(t->vt, r, col, key_mods(ev->state));
         }
+        update_hover(t, line, col, 0);
         return;
     }
+
+    update_hover(t, line, col, (ev->state & ControlMask) != 0);
 
     if (!t->dragging)
         return;

@@ -55,6 +55,12 @@ typedef struct Term {
     int anchor_col;
     int pending_g;
 
+    /* URL hover */
+    char hover_url[2048];
+    uint64_t hover_line;
+    int hover_c0, hover_c1;
+    int hover_active;
+
     unsigned char *dirty;
     int dirty_all;
 

@@ -14,6 +14,7 @@ typedef struct {
     int  scrollback;
     char shell[512];
     int  shell_is_command;
+    char url_handler[256];
     Rgb  fg, bg, cursor, sel_fg, sel_bg;
     Rgb  palette[256];
     int  cursor_blink;
