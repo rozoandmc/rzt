@@ -2,3 +2,6 @@
 /rzt
 *.o
 *.d
+
+# private notes
+/TODO.md
