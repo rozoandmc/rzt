@@ -193,6 +193,14 @@ static int cb_settermprop(VTermProp prop, VTermValue *val, void *u) {
             t->alt_screen = val->boolean;
             images_clear(&t->images);
             t->view_offset = 0;
+            t->sel_active = 0;
+            t->dragging = 0;
+            t->hover_active = 0;
+            t->hover_url[0] = 0;
+            if (t->alt_screen && t->copy_mode) {
+                t->copy_mode = 0;
+                t->pending_g = 0;
+            }
             mark_all(t);
         }
         break;
@@ -259,6 +267,8 @@ static int cb_sb_clear(void *u) {
 
 static int cb_sb_pushline(int cols, const VTermScreenCell *cells, void *u) {
     Term *t = u;
+    if (t->alt_screen)
+        return 1;
     if (t->cfg->scrollback > 0) {
         if (!t->sb) {
             t->sb_cap = t->cfg->scrollback;
@@ -293,6 +303,8 @@ static int cb_sb_pushline(int cols, const VTermScreenCell *cells, void *u) {
 
 static int cb_sb_popline(int cols, VTermScreenCell *cells, void *u) {
     Term *t = u;
+    if (t->alt_screen)
+        return 0;
     if (t->sb_len <= 0)
         return 0;
     SbLine *l = sb_at(t, t->sb_len - 1);
@@ -1227,7 +1239,10 @@ static void enter_copy(Term *t) {
 static void exit_copy(Term *t) {
     t->copy_mode = 0;
     t->sel_active = 0;
+    t->sel_linewise = 0;
     t->dragging = 0;
+    t->pending_g = 0;
+    t->view_offset = 0;
     mark_all(t);
 }
 
@@ -1436,15 +1451,29 @@ static int copy_key(Term *t, KeySym ks, unsigned state) {
         exit_copy(t);
         return 1;
     case XK_o:
-    case XK_Return: {
-        char url[2048];
-        int c0 = 0, c1 = 0;
-        if (find_url_at(t, t->sel_line, t->sel_col, url, sizeof(url), &c0, &c1)) {
-            open_url(t, url);
+        {
+            char url[2048];
+            int c0 = 0, c1 = 0;
+            if (find_url_at(t, t->sel_line, t->sel_col, url, sizeof(url), &c0, &c1))
+                open_url(t, url);
             return 1;
         }
-        return 0;
-    }
+    case XK_Return:
+        if (t->sel_active) {
+            copy_selection(t);
+            t->sel_active = 0;
+            exit_copy(t);
+            return 1;
+        } else {
+            char url[2048];
+            int c0 = 0, c1 = 0;
+            if (find_url_at(t, t->sel_line, t->sel_col, url, sizeof(url), &c0, &c1)) {
+                open_url(t, url);
+                return 1;
+            }
+            exit_copy(t);
+            return 1;
+        }
     case XK_Page_Up:
         move_line(t, -(t->rows - 2));
         return 1;
@@ -1452,7 +1481,7 @@ static int copy_key(Term *t, KeySym ks, unsigned state) {
         move_line(t, t->rows - 2);
         return 1;
     default:
-        return 0;
+        return 1;
     }
 }
 
@@ -1703,7 +1732,8 @@ void term_key(Term *t, XKeyEvent *ev) {
     int shift = (st & ShiftMask) != 0;
 
     if (ctrl && shift && ks == XK_space) {
-        enter_copy(t);
+        if (!t->alt_screen)
+            enter_copy(t);
         return;
     }
     if (ctrl && shift && (ks == XK_v || ks == XK_V)) {
